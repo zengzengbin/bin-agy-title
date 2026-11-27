@@ -20,7 +20,7 @@ Antigravity 的本地会话管理接口（`ConversationService/UpdateConversatio
 
 1. **按用户轮次去重的 `PreInvocation` Hook（`scripts/title_hook.py`）**：
    - 对 `lastUserInput`（剥离时间戳等动态元数据后）做哈希去重，保证同一轮内多次工具调用不重复计数、不重复注入，保护 Prompt Cache；
-   - 自动识别并跳过 Subagent 子代理会话、已归档会话与已置顶（UI 置顶或本地 `.pinned`）会话；
+   - 自动识别并跳过 Subagent 子代理会话、`/btw` 侧边提问分支会话、已归档会话与已置顶（UI 置顶或本地 `.pinned`）会话；
    - 只读解析 `<app_data_dir>/annotations/<conversationId>.pbtxt` 获取当前标题：前 3 个用户轮次内若标题尚不符合「emoji 对象｜目标」则注入完整规则，之后每 8 个用户轮次注入精简复核提示；其余轮次零注入。
 2. **官方 `ConversationService` 改名脚本（`scripts/set_title.py`）**：
    - 当主 Agent 判断需要改名时，可与当轮首个工具并行执行 `set_title.py "<新标题>"`（无需额外增加对话轮次）；

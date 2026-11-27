@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import sys
+import urllib.error
 import urllib.request
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -96,7 +97,13 @@ def main() -> int:
         print(f"unpinned: {cid}")
         return 0
 
-    conv = call_conversation_api("GetConversation", {"conversationId": cid})
+    try:
+        conv = call_conversation_api("GetConversation", {"conversationId": cid})
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            print("skipped: side-question (/btw) or non-top-level conversation")
+            return 0
+        raise
     meta = conv.get("metadata") or {}
     ann = conv.get("annotations") or {}
     state_obj = conv.get("state") or {}

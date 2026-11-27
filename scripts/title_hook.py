@@ -74,7 +74,8 @@ def resolve_app_data_dir(data: dict) -> str:
     return os.path.expanduser("~/.gemini/antigravity")
 
 
-def is_subagent_transcript(transcript_path: str) -> bool:
+def is_non_top_level_transcript(transcript_path: str) -> bool:
+    """Return True for subagents and branched /btw side-question transcripts."""
     if not transcript_path:
         return False
     expanded = os.path.expanduser(transcript_path)
@@ -83,20 +84,47 @@ def is_subagent_transcript(transcript_path: str) -> bool:
     try:
         with open(expanded, encoding="utf-8", errors="ignore") as f:
             saw_user = False
-            for _ in range(6):
+            for idx in range(6):
                 line = f.readline()
                 if not line:
                     break
                 step = json.loads(line)
+                # /btw side-questions fork mid-conversation, so their first step_index > 0
+                if idx == 0 and int(step.get("step_index") or 0) > 0:
+                    return True
                 src = step.get("source")
                 stype = step.get("type")
                 if src in ("USER_EXPLICIT", "USER") or stype == "USER_INPUT":
                     saw_user = True
                     break
-                if src == "SYSTEM_SDK":
+                if src == "SYSTEM_SDK" and not saw_user:
                     return True
                 if src == "MODEL" and not saw_user:
                     return True
+    except Exception:
+        return False
+    return False
+
+
+def is_side_question_id(app_data_dir: str, cid: str) -> bool:
+    """Check recent parent .pbtxt files for side_question_cascade_ids:\"<cid>\" (/btw sessions)."""
+    ann_dir = os.path.join(app_data_dir, "annotations")
+    if not os.path.isdir(ann_dir):
+        return False
+    needle = f'side_question_cascade_ids:"{cid}"'.encode("ascii")
+    try:
+        entries = []
+        with os.scandir(ann_dir) as it:
+            for e in it:
+                if e.name.endswith(".pbtxt") and e.is_file():
+                    entries.append((e.stat().st_mtime, e.path))
+        entries.sort(reverse=True)
+        for _, path in entries[:15]:
+            try:
+                if needle in open(path, "rb").read():
+                    return True
+            except Exception:
+                continue
     except Exception:
         return False
     return False
@@ -174,11 +202,13 @@ def main() -> None:
     if not user_text:
         return emit_empty()
 
-    if is_subagent_transcript(data.get("transcriptPath") or ""):
+    if is_non_top_level_transcript(data.get("transcriptPath") or ""):
         return emit_empty()
 
     app_data_dir = resolve_app_data_dir(data)
     ann = read_annotation_info(app_data_dir, cid)
+    if not ann["exists"] and is_side_question_id(app_data_dir, cid):
+        return emit_empty()
     if ann["pinned"] or ann["archived"]:
         return emit_empty()
 

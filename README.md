@@ -18,7 +18,7 @@ This project is a **Google Antigravity native plugin port** of [oil-oil/oil-code
 
 1. **`PreInvocation` Hook (`scripts/title_hook.py`)**:
    - Deduplicates invocations per user turn (ignoring tool-loop continuations within the same turn so prompt caching stays intact and `systemMessage` history is not spammed);
-   - Skips subagents, archived conversations, and pinned conversations automatically;
+   - Skips subagents, `/btw` side-question threads, archived conversations, and pinned conversations automatically;
    - Reads the current title read-only from `<app_data_dir>/annotations/<conversationId>.pbtxt`: injects full naming rules during the first 3 user turns if unformatted, and a short review prompt every 8th user turn thereafter.
 2. **Official `ConversationService` Rename Script (`scripts/set_title.py`)**:
    - When an update is needed, the main agent invokes `set_title.py "<new title>"` (in parallel with its first tool call when applicable), verifying top-level status via `GetConversation` and updating `annotations.title` via `UpdateConversation`.
