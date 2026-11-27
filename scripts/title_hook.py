@@ -2,6 +2,11 @@
 """Antigravity PreInvocation hook: periodically ask the main agent to review/update
 the conversation title (via scripts/set_title.py -> ConversationService/UpdateConversation).
 
+Uses a strict WHITELIST so ONLY top-level interactive main conversations are named.
+Unknown/unindexed sessions, subagents, /swarm workers, /boost workers, /btw side-chats,
+forked/branched sessions, arena/battle sessions, voice chats, archived, and pinned
+sessions are all skipped automatically.
+
 Controls:
 - Pause globally: create <plugin_dir>/paused (or disable the plugin in Antigravity Customizations)
 - Pin one conversation: create <plugin_dir>/state/<conversationId>.pinned (or pin it in Antigravity UI)
@@ -9,7 +14,9 @@ Controls:
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
+import sqlite3
 import sys
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -74,69 +81,13 @@ def resolve_app_data_dir(data: dict) -> str:
     return os.path.expanduser("~/.gemini/antigravity")
 
 
-def is_non_top_level_transcript(transcript_path: str) -> bool:
-    """Return True for subagents and branched /btw side-question transcripts."""
-    if not transcript_path:
-        return False
-    expanded = os.path.expanduser(transcript_path)
-    if not os.path.isfile(expanded):
-        return False
-    try:
-        with open(expanded, encoding="utf-8", errors="ignore") as f:
-            saw_user = False
-            for idx in range(6):
-                line = f.readline()
-                if not line:
-                    break
-                step = json.loads(line)
-                # /btw side-questions fork mid-conversation, so their first step_index > 0
-                if idx == 0 and int(step.get("step_index") or 0) > 0:
-                    return True
-                src = step.get("source")
-                stype = step.get("type")
-                if src in ("USER_EXPLICIT", "USER") or stype == "USER_INPUT":
-                    saw_user = True
-                    break
-                if src == "SYSTEM_SDK" and not saw_user:
-                    return True
-                if src == "MODEL" and not saw_user:
-                    return True
-    except Exception:
-        return False
-    return False
-
-
-def is_side_question_id(app_data_dir: str, cid: str) -> bool:
-    """Check recent parent .pbtxt files for side_question_cascade_ids:\"<cid>\" (/btw sessions)."""
-    ann_dir = os.path.join(app_data_dir, "annotations")
-    if not os.path.isdir(ann_dir):
-        return False
-    needle = f'side_question_cascade_ids:"{cid}"'.encode("ascii")
-    try:
-        entries = []
-        with os.scandir(ann_dir) as it:
-            for e in it:
-                if e.name.endswith(".pbtxt") and e.is_file():
-                    entries.append((e.stat().st_mtime, e.path))
-        entries.sort(reverse=True)
-        for _, path in entries[:15]:
-            try:
-                if needle in open(path, "rb").read():
-                    return True
-            except Exception:
-                continue
-    except Exception:
-        return False
-    return False
-
-
 def unescape_pbtxt_bytes(escaped: bytes) -> str:
     out = bytearray()
     i = 0
     length = len(escaped)
     while i < length:
         b = escaped[i]
-        if b != 0x5C or i + 1 >= length:  # not backslash
+        if b != 0x5C or i + 1 >= length:
             out.append(b)
             i += 1
             continue
@@ -166,18 +117,113 @@ def unescape_pbtxt_bytes(escaped: bytes) -> str:
 def read_annotation_info(app_data_dir: str, cid: str) -> dict:
     pb_path = os.path.join(app_data_dir, "annotations", f"{cid}.pbtxt")
     if not os.path.isfile(pb_path):
-        return {"exists": False, "title": "", "pinned": False, "archived": False}
+        return {"exists": False, "has_view_time": False, "title": "", "pinned": False, "archived": False}
     try:
         raw = open(pb_path, "rb").read()
     except Exception:
-        return {"exists": False, "title": "", "pinned": False, "archived": False}
+        return {"exists": False, "has_view_time": False, "title": "", "pinned": False, "archived": False}
+    has_view_time = b"last_user_view_time" in raw
     pinned = bool(re.search(rb"\bpinned\s*:\s*true\b", raw))
     archived = bool(re.search(rb"\barchived\s*:\s*true\b", raw))
     title = ""
     m = re.search(rb'\btitle\s*:\s*"((?:[^"\\]|\\.)*)"', raw)
     if m:
         title = unescape_pbtxt_bytes(m.group(1)).strip()
-    return {"exists": True, "title": title, "pinned": pinned, "archived": archived}
+    return {
+        "exists": True,
+        "has_view_time": has_view_time,
+        "title": title,
+        "pinned": pinned,
+        "archived": archived,
+    }
+
+
+def open_sqlite_ro(db_path: str) -> sqlite3.Connection:
+    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=0.2)
+
+
+def is_valid_root_transcript(transcript_path: str) -> bool:
+    """If transcript exists, verify it starts at step 0 and has an explicit user turn before model output."""
+    if not transcript_path:
+        return True
+    expanded = os.path.expanduser(transcript_path)
+    if not os.path.isfile(expanded):
+        return True
+    try:
+        with open(expanded, encoding="utf-8", errors="ignore") as f:
+            for idx in range(6):
+                line = f.readline()
+                if not line:
+                    break
+                step = json.loads(line)
+                if idx == 0 and int(step.get("step_index") or 0) != 0:
+                    return False
+                src = step.get("source")
+                stype = step.get("type")
+                if src in ("USER_EXPLICIT", "USER") or stype == "USER_INPUT":
+                    return True
+                if src in ("MODEL", "SYSTEM_SDK"):
+                    return False
+    except Exception:
+        return False
+    return True
+
+
+def whitelist_main_session(app_data_dir: str, cid: str, transcript_path: str = "") -> dict | None:
+    """Strict whitelist: return annotation dict ONLY for top-level interactive main chats.
+    Any unknown, headless, subagent, swarm, boost, workflow, /btw, forked, battle,
+    voice, archived, or pinned session returns None.
+    """
+    # 1. Exclude voice chats
+    if os.path.exists(os.path.join(app_data_dir, "voice_chats", f"{cid}.json")):
+        return None
+
+    # 2. Must have desktop UI annotation record viewed by user, and not be pinned/archived
+    ann = read_annotation_info(app_data_dir, cid)
+    if not ann["exists"] or not ann["has_view_time"] or ann["pinned"] or ann["archived"]:
+        return None
+
+    # 3. Must be indexed in conversation_summaries.db as a root session with no agent/parent/battle
+    sum_db = os.path.join(app_data_dir, "conversation_summaries.db")
+    if not os.path.isfile(sum_db):
+        return None
+    try:
+        with open_sqlite_ro(sum_db) as con:
+            row = con.execute(
+                "SELECT agent_name, parent_conversation_id, nesting_depth, battle_id "
+                "FROM conversation_summaries WHERE conversation_id = ?",
+                (cid,),
+            ).fetchone()
+        if row is None:
+            return None
+        agent_name, parent_id, nesting_depth, battle_id = row
+        if agent_name or parent_id or int(nesting_depth or 0) != 0 or battle_id:
+            return None
+    except Exception:
+        return None
+
+    # 4. Must be a main Cascade trajectory (type == 4) with no fork/parent refs and no battle mode
+    conv_db = os.path.join(app_data_dir, "conversations", f"{cid}.db")
+    if not os.path.isfile(conv_db):
+        return None
+    try:
+        with open_sqlite_ro(conv_db) as con:
+            tm = con.execute("SELECT trajectory_type FROM trajectory_meta LIMIT 1").fetchone()
+            if not tm or int(tm[0]) != 4:
+                return None
+            if con.execute("SELECT 1 FROM parent_references LIMIT 1").fetchone() is not None:
+                return None
+            if con.execute("SELECT 1 FROM battle_mode_infos LIMIT 1").fetchone() is not None:
+                return None
+    except Exception:
+        return None
+
+    # 5. Transcript sanity check (starts at step 0 with explicit user input)
+    if not is_valid_root_transcript(transcript_path):
+        return None
+
+    return ann
 
 
 def main() -> None:
@@ -202,14 +248,9 @@ def main() -> None:
     if not user_text:
         return emit_empty()
 
-    if is_non_top_level_transcript(data.get("transcriptPath") or ""):
-        return emit_empty()
-
     app_data_dir = resolve_app_data_dir(data)
-    ann = read_annotation_info(app_data_dir, cid)
-    if not ann["exists"] and is_side_question_id(app_data_dir, cid):
-        return emit_empty()
-    if ann["pinned"] or ann["archived"]:
+    ann = whitelist_main_session(app_data_dir, cid, data.get("transcriptPath") or "")
+    if ann is None:
         return emit_empty()
 
     os.makedirs(STATE_DIR, exist_ok=True)

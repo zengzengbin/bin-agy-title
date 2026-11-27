@@ -138,13 +138,15 @@ def main() -> int:
         parser.print_help()
         return 1
 
-    # Skip subagent / child conversations automatically
-    if meta.get("parentConversationId"):
-        print("skipped: child/subagent conversation")
+    # Whitelist check: only top-level interactive conversations (no parent, root == self, not automation)
+    root_id = (meta.get("rootConversationId") or "").strip()
+    tags = meta.get("tags") or []
+    if meta.get("parentConversationId") or (root_id and root_id != cid) or "automation" in tags:
+        print("skipped: non-top-level or automated conversation")
         return 0
 
-    if not args.force and (ann.get("pinned") or os.path.exists(pin_file)):
-        print("skipped: conversation is pinned")
+    if not args.force and (ann.get("pinned") or ann.get("archived") or os.path.exists(pin_file)):
+        print("skipped: conversation is pinned or archived")
         return 0
 
     new_title = sanitize_title(args.title)
