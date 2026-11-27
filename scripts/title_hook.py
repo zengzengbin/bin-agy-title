@@ -278,7 +278,7 @@ def main() -> None:
 
     title = ann["title"]
     formatted = "｜" in title
-    if not ((n <= 3 and not formatted) or n % 8 == 0):
+    if not ((n <= 3 and not formatted) or n % 10 == 0):
         return emit_empty()
 
     if formatted:

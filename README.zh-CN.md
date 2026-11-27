@@ -21,7 +21,7 @@ Antigravity 的本地会话管理接口（`ConversationService/UpdateConversatio
 1. **按用户轮次去重的 `PreInvocation` Hook（`scripts/title_hook.py`）**：
    - 对 `lastUserInput`（剥离时间戳等动态元数据后）做哈希去重，保证同一轮内多次工具调用不重复计数、不重复注入，保护 Prompt Cache；
    - **严格主会话白名单**（与 `bin-claude-title` 设计一致，未知会话默认跳过）：必须同时满足存在桌面端浏览记录（`annotations/<id>.pbtxt` 含 `last_user_view_time`）、在 `conversation_summaries.db` 中为顶层非 Agent 会话（`agent_name=""`、`parent_conversation_id=""`、`nesting_depth=0`、`battle_id=""`）、且轨迹库 `conversations/<id>.db` 为主对话类型（`trajectory_type=4`、无 `parent_references` 分叉引用、无 `battle_mode_infos` 竞技场标记、非 `voice_chats` 语音通话）。Subagent 子代理、`/swarm` 蜂群 Worker（即使在面板点开查看过或 `fork` 分叉过）、`/boost` 派生代理、`run_workflow`、`/btw` 侧边提问、分叉会话、Arena 模型对比、语音模式、无头 CLI / 后台定时任务、已归档与已置顶会话全部自动排除；
-   - 只读解析 `<app_data_dir>/annotations/<conversationId>.pbtxt` 获取当前标题：前 3 个用户轮次内若标题尚不符合「emoji 对象｜目标」则注入完整规则，之后每 8 个用户轮次注入精简复核提示；其余轮次零注入。
+   - 只读解析 `<app_data_dir>/annotations/<conversationId>.pbtxt` 获取当前标题：前 3 个用户轮次内若标题尚不符合「emoji 对象｜目标」则注入完整规则，之后每 10 个用户轮次注入精简复核提示；其余轮次零注入。
 2. **官方 `ConversationService` 改名脚本（`scripts/set_title.py`）**：
    - 当主 Agent 判断需要改名时，可与当轮首个工具并行执行 `set_title.py "<新标题>"`（无需额外增加对话轮次）；
    - 先调用 `GetConversation` 二次校验顶层会话（非 `parentConversationId` 子会话）与未置顶状态，再调用 `UpdateConversation` 实时刷新侧边栏标题。
