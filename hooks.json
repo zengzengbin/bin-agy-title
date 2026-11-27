@@ -1,0 +1,11 @@
+{
+  "bin-agy-title": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python scripts/title_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

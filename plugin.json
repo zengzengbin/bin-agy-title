@@ -1,0 +1,18 @@
+{
+  "name": "bin-agy-title",
+  "displayName": "bin-agy-title",
+  "version": "0.1.0",
+  "description": "Keep Antigravity conversation titles in sync with your active task as 'emoji subject｜goal' (Antigravity port of oil-codex-title / bin-claude-title).",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "zengzengbin",
+    "url": "https://github.com/zengzengbin"
+  },
+  "homepage": "https://github.com/zengzengbin/bin-agy-title",
+  "repository": "https://github.com/zengzengbin/bin-agy-title",
+  "suggestedPrompts": [
+    "Check the current conversation title status",
+    "Pin this conversation's current title",
+    "Pause automatic topic naming for all sessions"
+  ]
+}
