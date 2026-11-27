@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-让 **Google Antigravity**（App / IDE / CLI）的话题标题跟上你正在做的事情：自动命名为「类别 emoji + 对象｜目标」，话题再多也好找。
+让 **Google Antigravity**（2.0 App / IDE / CLI）的话题标题自动跟上你正在做的事情：命名为「类别 emoji + 对象｜目标」，话题再多也能一眼找回。
 
 | 原来的标题 | 更容易找回的标题 |
 | --- | --- |
@@ -11,20 +11,107 @@
 
 ## 致谢
 
-本项目是 [oil-oil/oil-codex-title](https://github.com/oil-oil/oil-codex-title) 与 [zengzengbin/bin-claude-title](https://github.com/zengzengbin/bin-claude-title) 的 **Google Antigravity 原生插件移植版**。  
-**衷心感谢原作者 [oil](https://github.com/oil-oil)**：命名规范（「emoji 对象｜目标」结构、类别体系、主线稳定与语言跟随规则）与整体设计思路均源自原项目；本项目沿用 [MIT 许可证](LICENSE) 并保留原作者版权声明。
+本工具沿如下链条移植而来，命名规范（「emoji 对象｜目标」结构、类别体系、主线稳定与语言跟随规则）与整体设计均源自原作者 **[oil](https://github.com/oil-oil)**：
 
-## 工作方式（针对 Antigravity 的平台适配）
+[oil-oil/oil-codex-title](https://github.com/oil-oil/oil-codex-title)（MIT，Codex 原版）  
+→ [zengzengbin/bin-claude-title](https://github.com/zengzengbin/bin-claude-title)（MIT，Claude Code 桌面端移植）  
+→ **bin-agy-title**（本工具，Google Antigravity 原生插件移植，沿用 [MIT 许可证](LICENSE)）
 
-Antigravity 的本地会话管理接口（`ConversationService/UpdateConversation`）所需的连接地址与 CSRF 令牌仅注入在主 Agent 的 `run_command` 终端环境中，不直接暴露给 Hook 或 MCP 子进程；同时 Antigravity 的 `PreInvocation` 在单轮工具循环中会多次触发，且注入的 `systemMessage` 会持久保留在对话历史中。因此本插件做了以下原生适配：
+## 实现方式
 
-1. **按用户轮次去重的 `PreInvocation` Hook（`scripts/title_hook.py`）**：
-   - 对 `lastUserInput`（剥离时间戳等动态元数据后）做哈希去重，保证同一轮内多次工具调用不重复计数、不重复注入，保护 Prompt Cache；
-   - **严格主会话白名单**（与 `bin-claude-title` 设计一致，未知会话默认跳过）：必须同时满足存在桌面端浏览记录（`annotations/<id>.pbtxt` 含 `last_user_view_time`）、在 `conversation_summaries.db` 中为顶层非 Agent 会话（`agent_name=""`、`parent_conversation_id=""`、`nesting_depth=0`、`battle_id=""`）、且轨迹库 `conversations/<id>.db` 为主对话类型（`trajectory_type=4`、无 `parent_references` 分叉引用、无 `battle_mode_infos` 竞技场标记、非 `voice_chats` 语音通话）。Subagent 子代理、`/swarm` 蜂群 Worker（即使在面板点开查看过或 `fork` 分叉过）、`/boost` 派生代理、`run_workflow`、`/btw` 侧边提问、分叉会话、Arena 模型对比、语音模式、无头 CLI / 后台定时任务、已归档与已置顶会话全部自动排除；
-   - 只读解析 `<app_data_dir>/annotations/<conversationId>.pbtxt` 获取当前标题：前 3 个用户轮次内若标题尚不符合「emoji 对象｜目标」则注入完整规则，之后每 8 个用户轮次注入精简复核提示；其余轮次零注入。
-2. **官方 `ConversationService` 改名脚本（`scripts/set_title.py`）**：
-   - 当主 Agent 判断需要改名时，可与当轮首个工具并行执行 `set_title.py "<新标题>"`（无需额外增加对话轮次）；
-   - 先调用 `GetConversation` 二次校验顶层会话（非 `parentConversationId` 子会话）与未置顶状态，再调用 `UpdateConversation` 实时刷新侧边栏标题。
+### 机制总览
+
+```text
+用户在 Antigravity 主对话发送消息
+   │
+   ▼
+Language Server 触发插件 PreInvocation Hook（stdin 传入 conversationId / transcriptPath / lastUserInput）
+   │
+   ▼
+scripts/title_hook.py
+   │  1. 严格 5 层主会话白名单校验（非顶层桌面主对话直接输出 {} 退出）
+   │  2. 剥离动态元数据后按 lastUserInput 哈希去重（单轮内多次工具循环不重复触发）
+   │  3. 只读解析 annotations/<id>.pbtxt 当前标题与置顶状态：
+   │       · 前 3 轮且标题未含「｜」 → 注入完整 naming_rules.md
+   │       · 此后每 8 轮（n % 8 == 0）→ 注入 2 行精简复核提示
+   │       · 其余轮次 → 输出 {} 静默退出（0 token 注入）
+   ▼
+Language Server 将规则作为 systemMessage 追加到当轮轨迹末尾（不破前序 Prompt Cache）
+   │
+   ▼
+主 Agent 正常处理用户任务，同时静默判断标题
+   │  已合规且主线未变 → 什么都不做
+   │  需改名 → 与当轮首个工具并行调用 run_command 执行 scripts/set_title.py "<新标题>"
+   ▼
+set_title.py 调官方本地接口 ConversationService（GetConversation 二次校验 → UpdateConversation）
+   │
+   ▼
+Antigravity 侧边栏标题实时刷新为「emoji 对象｜目标」
+```
+
+### 与 Claude 原版的关键差异
+
+| 差异点 | `bin-claude-title`（Claude 桌面端） | `bin-agy-title`（Google Antigravity） |
+| --- | --- | --- |
+| **插件形态** | 写入 `~/.claude/settings.json` 注册单脚本 Hook | 标准原生插件 `~/.gemini/config/plugins/bin-agy-title/`（支持面板一键启停） |
+| **生命周期事件** | `UserPromptSubmit`（每条用户消息仅触发 1 次） | `PreInvocation`（单轮工具循环每次调模型前均触发，故新增输入哈希去重） |
+| **读当前标题** | 扫描 `%LOCALAPPDATA%\Claude-Data`（仅限 Windows） | 只读 `<app_data_dir>/annotations/<id>.pbtxt`（兼容原始 UTF-8 与八进制转义，跨平台支持 Win/macOS/Linux） |
+| **改名通道** | 内置 MCP `mcp__ccd_session_mgmt__set_session_title` | `run_command` 调 `set_title.py` → 本地 Connect RPC `ConversationService/UpdateConversation`（LS 地址与 CSRF 令牌仅注入在 Agent 终端环境，不注入 Hook/MCP 子进程） |
+| **上下文留存** | `additionalContext` 仅当轮瞬时附加 | `injectSteps`（`systemMessage`）保留在轨迹历史中，通过单轮去重 + 合规跳过控制在极低体积 |
+
+### 严格 5 层主会话白名单（未知默认一律跳过）
+
+为避免向衍生代理或分支会话注入无关提示，Hook 采用严格白名单，**必须同时满足全部 5 项条件**才放行（单次只读校验实测约 `4.3ms`）：
+
+| 层级 | 只读数据源 | 放行条件 | 自动拦截的非主会话 |
+| --- | --- | --- | --- |
+| **1. 非语音模式** | `voice_chats/<id>.json` | 文件不存在 | 实时语音通话（Voice Mode） |
+| **2. 桌面端已浏览** | `annotations/<id>.pbtxt` | 文件存在且含 `last_user_view_time`，未 `pinned` / `archived` | `/btw` 侧边提问、无头 CLI `agy -p`、未打开过的后台任务、未落盘未知会话 |
+| **3. 顶层非 Agent 索引** | `conversation_summaries.db` | 记录存在，且 `agent_name=""`、`parent_conversation_id=""`、`nesting_depth=0`、`battle_id=""` | 所有内置/自定义 Subagent、`/swarm` 全部 Worker（含在面板点开查看过或分叉的）、`/boost` 派生代理、`run_workflow`、Arena 模型对比 |
+| **4. 主对话轨迹类型** | `conversations/<id>.db` | `trajectory_type == 4`（主 Cascade），且 `parent_references` 与 `battle_mode_infos` 为空 | `/btw`（`type=22` 且有 `parent_references`）、分叉会话、内联编辑/终端生成轨迹 |
+| **5. 起始轨迹与 API 兜底** | `transcript.jsonl` + `set_title.py` | 首步 `step_index == 0` 且有显式用户输入；改名脚本二次校验 `rootConversationId == self` 且无 `automation` 标签 | 中途分叉会话、`CreateConversation` 自动化任务 |
+
+### 与 Antigravity 内置起名的关系
+
+Antigravity 会在首轮自动生成英文/自然语言短标题（写入 `annotations.title` 或 `state.summary`，如 `Antigravity Adaptation Issue`）。两套机制自然衔接：正事会话在前 3 轮内被覆盖为结构化的「emoji 对象｜目标」；纯寒暄或信息不足时按规则不改名，保留内置标题兜底。
+
+### 文件清单
+
+- `plugin.json` / `hooks.json` / `assets/logo.svg`：Antigravity 原生插件清单、Hook 声明与图标
+- `scripts/title_hook.py`：`PreInvocation` 5 层白名单校验、单轮输入去重、`.pbtxt` 解析与按需规则注入
+- `scripts/set_title.py`：`ConversationService` 官方接口改名及 `--status` / `--pin` / `--pause` 命令行控制
+- `scripts/naming_rules.md`：命名结构、8 大类别与主线稳定性规则
+- `install.py`：跨平台幂等安装器（自动保留运行时 `state/` 与 `paused`）
+
+## 实现效果
+
+2026-11-27 在 Google Antigravity 2.0 桌面端（Windows，`hub-2.35.2`）实测：
+
+### 1. 脚本与链路单元测试
+
+| 测试项 | 结果 |
+| --- | --- |
+| `.pbtxt` 原始 UTF-8 字节与八进制转义双格式解码（含 emoji 与全角 `｜`） | ✅ |
+| `n=1..3` 未格式化标题注入完整规则；改好后 `n=2..7` 静默输出 `{}` | ✅ |
+| 单轮内多次工具循环（含 `<ADDITIONAL_METADATA>` 时间戳变化）哈希去重不重复注入 | ✅ |
+| `n=8`（每 8 轮）定频注入 2 行精简复核提示 | ✅ |
+| `paused` 全局暂停、UI `pinned:true` 与本地 `state/<id>.pinned` 拦截 | ✅ |
+| Windows `cmd /c` 真实插件目录调用与 `GetAllPlugins` 动态发现（`disabled: false, hasHooks: true`） | ✅ |
+
+### 2. 本机 137 条真实历史会话全量白名单回归
+
+| 会话样本分类 | 数量 | 白名单判定 | 结论 |
+| --- | --- | --- | --- |
+| 桌面端真实顶层主对话 | 52 条 | 全部放行（52/52） | ✅ 0 漏判 |
+| Subagent / `/swarm` / `/boost` 多级代理（`depth=1~2`） | 79 条 | 全部拦截 | ✅ 0 误放 |
+| 在 UI 面板点开查看过（已生成 `.pbtxt`）的 Swarm Worker | 2 条 | 全部拦截 | ✅ 靠 `conversation_summaries.db` 精准识别 |
+| `/btw` 侧边提问分支会话（`step_index=101`, `type=22`） | 1 条 | 拦截（`set_title.py` 亦优雅跳过 404） | ✅ 第 1 轮起 0 token 注入 |
+| 实时语音通话（`voice_chats/`）与无索引目录 | 3 条 | 全部拦截 | ✅ 0 误放 |
+
+### 3. 端到端真实会话表现与上下文开销
+
+- **实时改名**：当前移植开发主对话通过 `ConversationService/UpdateConversation` 实时由 `Antigravity Adaptation Issue` 刷新为 `🧩 bin-agy-title｜Antigravity 适配开发`，侧边栏立即生效；第 8 轮自动触发精简复核提示，主线未变保持静默不打扰。
+- **缓存与上下文成本**：注入消息追加在当轮轨迹末尾，**100% 命中前序 Prompt Cache**；首次命名轮次约消耗 `450~500 tokens` + 1 次可并行的脚本调用，此后每 8 轮仅约 `90 tokens` 复核提示，20 轮长对话累计占比不到 `1%`。
 
 ## 安装
 
@@ -38,14 +125,15 @@ python install.py
 
 安装脚本会把插件复制到 `~/.gemini/config/plugins/bin-agy-title/`（重复运行幂等，自动保留 `state/` 与 `paused` 状态文件）。Antigravity 会自动发现并加载该插件，无需手动修改 `config.json`。
 
-## 日常控制
+## 日常控制与卸载
 
-- **面板一键开关**：在 Antigravity 侧边栏 **Customizations → Installed → Plugins** 中直接启用/禁用 `bin-agy-title`。
+- **面板一键开关**：在 Antigravity 侧边栏 **Customizations → Installed → Plugins** 中直接启用/禁用 `bin-agy-title`（实时生效，无需重启）。
 - **命令行快捷控制**（在 Antigravity 会话终端中）：
   - 查看当前话题命名状态：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --status`
   - 固定当前话题标题：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --pin`（或在 UI 侧边栏直接 Pin 该会话）
   - 取消固定：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --unpin`
   - 全局暂停 / 恢复：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --pause` / `--resume`（等价于创建/删除 `~/.gemini/config/plugins/bin-agy-title/paused`）
+- **完全卸载**：删除 `~/.gemini/config/plugins/bin-agy-title/` 目录即可。
 
 ## 已知边界
 
