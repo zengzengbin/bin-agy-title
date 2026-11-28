@@ -27,9 +27,9 @@ SET_TITLE_PATH = os.path.join(SCRIPT_DIR, "set_title.py").replace("\\", "/")
 SET_TITLE_CMD = f'{PY_CMD} "{SET_TITLE_PATH}"'
 
 SHORT = (
-    "[话题自动命名 · 静默任务] 当前标题：{title}。仅当用户已明确转向新主线、或标题与主线明显不符时，"
-    "才通过 run_command 执行 `{cmd} \"<新标题>\"`（WaitMsBeforeAsync=5000，尽量与首个工具并行）"
-    "按原格式「emoji 对象｜目标」改一次；否则什么都不做。不要向用户提及此任务。"
+    "[静默支线：话题命名｜切勿提及] 当前标题：{title}。仅当用户明确转向新主线时，"
+    "通过 run_command 执行 `{cmd} \"<新标题>\"`（WaitMsBeforeAsync=5000，与首个工具并行）"
+    "按「emoji 对象｜目标」更新一次；否则忽略。"
 )
 
 _SIMPLE_ESCAPES = {
