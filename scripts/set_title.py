@@ -4,6 +4,7 @@
 Usage:
   python set_title.py "🧩 对象｜目标"
   python set_title.py --status
+  python set_title.py --stats
   python set_title.py --pin | --unpin
   python set_title.py --pause | --resume
 """
@@ -17,7 +18,45 @@ import urllib.request
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_DIR = os.path.dirname(SCRIPT_DIR)
 STATE_DIR = os.path.join(PLUGIN_DIR, "state")
+INJECT_LOG_PATH = os.path.join(STATE_DIR, "inject_log.jsonl")
 PAUSED_FILE = os.path.join(PLUGIN_DIR, "paused")
+
+
+def print_inject_stats() -> int:
+    entries = []
+    if os.path.isfile(INJECT_LOG_PATH):
+        with open(INJECT_LOG_PATH, encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                ln = ln.strip()
+                if ln:
+                    try:
+                        entries.append(json.loads(ln))
+                    except Exception:
+                        pass
+    by_kind = {}
+    sessions = set()
+    total_tokens = 0
+    total_chars = 0
+    for e in entries:
+        k = e.get("kind", "unknown")
+        by_kind[k] = by_kind.get(k, 0) + 1
+        if e.get("cid"):
+            sessions.add(e["cid"])
+        total_tokens += int(e.get("tokensEst", 0))
+        total_chars += int(e.get("chars", 0))
+    summary = {
+        "logFile": INJECT_LOG_PATH,
+        "rollingCap": 200,
+        "loggedInjections": len(entries),
+        "uniqueSessionsInLog": len(sessions),
+        "byKind": by_kind,
+        "totalChars": total_chars,
+        "totalTokensEst": total_tokens,
+        "avgTokensPerSessionEst": round(total_tokens / len(sessions), 1) if sessions else 0,
+        "recent10": entries[-10:],
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
 
 
 def call_conversation_api(method: str, payload: dict) -> dict:
@@ -64,10 +103,14 @@ def main() -> int:
     parser.add_argument("--pause", action="store_true", help="Pause automatic naming globally")
     parser.add_argument("--resume", action="store_true", help="Resume automatic naming globally")
     parser.add_argument("--status", action="store_true", help="Show current conversation naming status")
+    parser.add_argument("--stats", action="store_true", help="Show rolling injection log statistics")
     parser.add_argument("--force", action="store_true", help="Allow renaming even if locally pinned")
     args = parser.parse_args()
 
     os.makedirs(STATE_DIR, exist_ok=True)
+
+    if args.stats:
+        return print_inject_stats()
 
     if args.pause:
         open(PAUSED_FILE, "w", encoding="utf-8").close()
@@ -127,6 +170,11 @@ def main() -> int:
                     "paused": os.path.exists(PAUSED_FILE),
                     "isChildConversation": bool(meta.get("parentConversationId")),
                     "turnCount": local_state.get("n", 0),
+                    "fullRuleSent": bool(local_state.get("full_sent", False)),
+                    "lastReviewTurn": local_state.get("last_review", 0),
+                    "injectCount": local_state.get("inject_count", 0),
+                    "injectChars": local_state.get("inject_chars", 0),
+                    "injectTokensEst": local_state.get("inject_tokens_est", 0),
                 },
                 ensure_ascii=False,
                 indent=2,

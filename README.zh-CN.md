@@ -31,17 +31,18 @@ Language Server 触发插件 PreInvocation Hook（stdin 传入 conversationId / 
 scripts/title_hook.py
    │  1. 严格 5 层主会话白名单校验（非顶层桌面主对话直接输出 {} 退出）
    │  2. 剥离动态元数据后按 lastUserInput 哈希去重（单轮内多次工具循环不重复触发）
-   │  3. 只读解析 annotations/<id>.pbtxt 当前标题与置顶状态：
-   │       · 前 3 轮且标题未含「｜」 → 注入完整 naming_rules.md
-   │       · 此后每 8 轮（n % 8 == 0）→ 注入 2 行精简复核提示
-   │       · 其余轮次 → 输出 {} 静默退出（0 token 注入）
+   │  3. 只读解析 annotations/<id>.pbtxt 当前标题与弹性调度：
+   │       · 首次未格式化 → 仅注入 1 次完整 naming_rules.md（full）
+   │       · 第 2~3 轮仍未格式化 → 仅发单句短唤醒（nudge，复用历史首轮规则）
+   │       · 满 8 轮复核 → 遇长消息自动延后至 ≤30 字轻量轮注入（最多 +3 轮兜底）
+   │       · 其余轮次 → 输出 {} 静默退出，每次注入记入 200 条滚动上限日志
    ▼
 Language Server 将规则作为 systemMessage 追加到当轮轨迹末尾（不破前序 Prompt Cache）
    │
    ▼
-主 Agent 正常处理用户任务，同时静默判断标题
+主 Agent 先聚焦规划用户主任务，最后顺带判断标题
    │  已合规且主线未变 → 什么都不做
-   │  需改名 → 与当轮首个工具并行调用 run_command 执行 scripts/set_title.py "<新标题>"
+   │  需改名 → 搭便车与当轮工具同批并行调用 scripts/set_title.py "<新标题>"（0 额外轮次）
    ▼
 set_title.py 调官方本地接口 ConversationService（GetConversation 二次校验 → UpdateConversation）
    │
@@ -129,7 +130,8 @@ python install.py
 
 - **面板一键开关**：在 Antigravity 侧边栏 **Customizations → Installed → Plugins** 中直接启用/禁用 `bin-agy-title`（实时生效，无需重启）。
 - **命令行快捷控制**（在 Antigravity 会话终端中）：
-  - 查看当前话题命名状态：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --status`
+  - 查看当前话题命名状态与累计注入量：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --status`
+  - 查看全局注入日志与 Token 统计（自动保留近 200 条）：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --stats`
   - 固定当前话题标题：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --pin`（或在 UI 侧边栏直接 Pin 该会话）
   - 取消固定：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --unpin`
   - 全局暂停 / 恢复：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --pause` / `--resume`（等价于创建/删除 `~/.gemini/config/plugins/bin-agy-title/paused`）

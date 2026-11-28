@@ -2,15 +2,17 @@
 """Antigravity PreInvocation hook: periodically ask the main agent to review/update
 the conversation title (via scripts/set_title.py -> ConversationService/UpdateConversation).
 
-Uses a strict WHITELIST so ONLY top-level interactive main conversations are named.
-Unknown/unindexed sessions, subagents, /swarm workers, /boost workers, /btw side-chats,
-forked/branched sessions, arena/battle sessions, voice chats, archived, and pinned
-sessions are all skipped automatically.
-
-Controls:
-- Pause globally: create <plugin_dir>/paused (or disable the plugin in Antigravity Customizations)
-- Pin one conversation: create <plugin_dir>/state/<conversationId>.pinned (or pin it in Antigravity UI)
+Key mechanisms:
+1. Strict 5-layer WHITELIST: only top-level interactive main conversations pass.
+2. Per-turn deduplication: ignores tool-loop continuations within the same user turn.
+3. Single full-rule injection: full rules are sent at most once per conversation
+   (turns 2-3 fall back to a tiny nudge if still unformatted, leveraging persistent history).
+4. Lightweight-turn review deferral: after 8 turns since last check, waits for a short
+   user message (<=30 chars) before injecting review, up to +3 turns max deferral (11 turns).
+5. Bounded injection log: records turn/kind/chars/estimated tokens in state/inject_log.jsonl
+   with a rolling cap of 200 entries.
 """
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -22,13 +24,24 @@ import sys
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_DIR = os.path.dirname(SCRIPT_DIR)
 STATE_DIR = os.path.join(PLUGIN_DIR, "state")
+INJECT_LOG_PATH = os.path.join(STATE_DIR, "inject_log.jsonl")
 PY_CMD = "python" if os.name == "nt" else "python3"
 SET_TITLE_PATH = os.path.join(SCRIPT_DIR, "set_title.py").replace("\\", "/")
 SET_TITLE_CMD = f'{PY_CMD} "{SET_TITLE_PATH}"'
 
+REVIEW_INTERVAL = 8
+MAX_REVIEW_DEFERRAL = 3  # force review at REVIEW_INTERVAL + MAX_REVIEW_DEFERRAL (11 turns)
+LIGHT_INPUT_MAX_CHARS = 30
+MAX_LOG_ENTRIES = 200
+
+NUDGE = (
+    "[静默支线：话题命名｜切勿提及] 先聚焦规划好用户请求，最后顺带检查：当前标题仍为「{title}」，"
+    "若主线已明确，按首轮已注入规则执行 `{cmd} \"<新标题>\"`（WaitMsBeforeAsync=5000，尽量搭便车与本轮工具并行）；仍为寒暄则忽略。"
+)
+
 SHORT = (
-    "[静默支线：话题命名｜切勿提及] 当前标题：{title}。仅当用户明确转向新主线时，"
-    "通过 run_command 执行 `{cmd} \"<新标题>\"`（WaitMsBeforeAsync=5000，与首个工具并行）"
+    "[静默支线：话题命名｜切勿提及] 先聚焦规划好用户请求，最后顺带检查（当前标题：{title}）："
+    "仅当用户明确转向新主线时，执行 `{cmd} \"<新标题>\"`（WaitMsBeforeAsync=5000，尽量搭便车与本轮工具并行）"
     "按「emoji 对象｜目标」更新一次；否则忽略。"
 )
 
@@ -45,6 +58,30 @@ _SIMPLE_ESCAPES = {
 def emit_empty() -> None:
     sys.stdout.write("{}\n")
     sys.stdout.flush()
+
+
+def estimate_tokens(text: str) -> int:
+    total = 0.0
+    for ch in text:
+        total += 1.0 if ord(ch) > 127 else 0.28
+    return max(1, round(total))
+
+
+def append_inject_log(entry: dict) -> None:
+    try:
+        lines = []
+        if os.path.isfile(INJECT_LOG_PATH):
+            with open(INJECT_LOG_PATH, encoding="utf-8", errors="ignore") as f:
+                lines = [ln for ln in f.read().splitlines() if ln.strip()]
+        lines.append(json.dumps(entry, ensure_ascii=False))
+        if len(lines) > MAX_LOG_ENTRIES:
+            lines = lines[-MAX_LOG_ENTRIES:]
+        tmp_path = INJECT_LOG_PATH + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(tmp_path, INJECT_LOG_PATH)
+    except Exception:
+        pass
 
 
 def clean_user_input(raw: str) -> str:
@@ -171,20 +208,14 @@ def is_valid_root_transcript(transcript_path: str) -> bool:
 
 
 def whitelist_main_session(app_data_dir: str, cid: str, transcript_path: str = "") -> dict | None:
-    """Strict whitelist: return annotation dict ONLY for top-level interactive main chats.
-    Any unknown, headless, subagent, swarm, boost, workflow, /btw, forked, battle,
-    voice, archived, or pinned session returns None.
-    """
-    # 1. Exclude voice chats
+    """Strict whitelist: return annotation dict ONLY for top-level interactive main chats."""
     if os.path.exists(os.path.join(app_data_dir, "voice_chats", f"{cid}.json")):
         return None
 
-    # 2. Must have desktop UI annotation record viewed by user, and not be pinned/archived
     ann = read_annotation_info(app_data_dir, cid)
     if not ann["exists"] or not ann["has_view_time"] or ann["pinned"] or ann["archived"]:
         return None
 
-    # 3. Must be indexed in conversation_summaries.db as a root session with no agent/parent/battle
     sum_db = os.path.join(app_data_dir, "conversation_summaries.db")
     if not os.path.isfile(sum_db):
         return None
@@ -203,7 +234,6 @@ def whitelist_main_session(app_data_dir: str, cid: str, transcript_path: str = "
     except Exception:
         return None
 
-    # 4. Must be a main Cascade trajectory (type == 4) with no fork/parent refs and no battle mode
     conv_db = os.path.join(app_data_dir, "conversations", f"{cid}.db")
     if not os.path.isfile(conv_db):
         return None
@@ -219,11 +249,18 @@ def whitelist_main_session(app_data_dir: str, cid: str, transcript_path: str = "
     except Exception:
         return None
 
-    # 5. Transcript sanity check (starts at step 0 with explicit user input)
     if not is_valid_root_transcript(transcript_path):
         return None
 
     return ann
+
+
+def save_state(state_path: str, state: dict) -> None:
+    try:
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+    except Exception:
+        pass
 
 
 def main() -> None:
@@ -264,29 +301,72 @@ def main() -> None:
 
     input_hash = hashlib.sha1(user_text.encode("utf-8")).hexdigest()[:16]
     if state.get("last_hash") == input_hash:
-        # Same user turn (e.g. tool-call continuation loop inside PreInvocation) -> skip silently
         return emit_empty()
 
-    n = int(state.get("n", 0)) + 1
+    prev_n = int(state.get("n", 0))
+    n = prev_n + 1
     state["n"] = n
     state["last_hash"] = input_hash
-    try:
-        with open(state_path, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False)
-    except Exception:
-        pass
 
     title = ann["title"]
     formatted = "｜" in title
-    if not ((n <= 3 and not formatted) or n % 8 == 0):
+    full_sent = bool(state.get("full_sent", prev_n >= 1 and formatted))
+    default_last_review = (prev_n // REVIEW_INTERVAL) * REVIEW_INTERVAL or (1 if prev_n >= 1 else 0)
+    last_review = int(state.get("last_review", default_last_review))
+    gap = n - last_review
+    is_light_turn = len(user_text) <= LIGHT_INPUT_MAX_CHARS
+
+    kind = ""
+    deferred = 0
+    if n <= 3 and not formatted:
+        kind = "nudge" if full_sent else "full"
+    elif gap >= REVIEW_INTERVAL:
+        if is_light_turn or gap >= REVIEW_INTERVAL + MAX_REVIEW_DEFERRAL:
+            deferred = max(0, gap - REVIEW_INTERVAL)
+            if formatted:
+                kind = "review"
+            else:
+                kind = "nudge" if full_sent else "full"
+        else:
+            # Heavy user prompt inside review window -> defer to a lighter turn (up to +3 turns)
+            save_state(state_path, state)
+            return emit_empty()
+    else:
+        save_state(state_path, state)
         return emit_empty()
 
-    if formatted:
-        rules = SHORT.replace("{title}", title).replace("{cmd}", SET_TITLE_CMD)
-    else:
+    display_title = title or "（默认未命名）"
+    if kind == "full":
         rules_file = os.path.join(SCRIPT_DIR, "naming_rules.md")
         with open(rules_file, encoding="utf-8") as f:
-            rules = f.read().replace("{title}", title or "（默认未命名）").replace("{cmd}", SET_TITLE_CMD)
+            rules = f.read().replace("{title}", display_title).replace("{cmd}", SET_TITLE_CMD)
+        state["full_sent"] = True
+    elif kind == "nudge":
+        rules = NUDGE.replace("{title}", display_title).replace("{cmd}", SET_TITLE_CMD)
+    else:
+        rules = SHORT.replace("{title}", display_title).replace("{cmd}", SET_TITLE_CMD)
+
+    chars = len(rules)
+    tok_est = estimate_tokens(rules)
+    state["last_review"] = n
+    state["inject_count"] = int(state.get("inject_count", 0)) + 1
+    state["inject_chars"] = int(state.get("inject_chars", 0)) + chars
+    state["inject_tokens_est"] = int(state.get("inject_tokens_est", 0)) + tok_est
+    save_state(state_path, state)
+
+    append_inject_log(
+        {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "cid": cid[:8],
+            "turn": n,
+            "kind": kind,
+            "deferred": deferred,
+            "userLen": len(user_text),
+            "chars": chars,
+            "tokensEst": tok_est,
+            "title": title,
+        }
+    )
 
     out = {
         "injectSteps": [
