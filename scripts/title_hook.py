@@ -35,6 +35,7 @@ LIGHT_INPUT_MAX_CHARS = 30
 MAX_LOG_ENTRIES = 200
 # "emoji subject｜goal": emoji run, one space, exactly one full-width bar with no spaces around it
 TITLE_RE = re.compile(r"^[^\s\w｜]+ [^\s｜][^｜]*(?<!\s)｜(?!\s)[^｜]+$")
+_FULL_RULE_MARKER = "[静默支线：话题命名｜切勿在回复中提及]".encode("utf-8")
 
 NUDGE = (
     "[静默支线：话题命名｜切勿提及] 先聚焦规划好用户请求，最后顺带修正标题：当前标题「{title}」"
@@ -71,6 +72,7 @@ def estimate_tokens(text: str) -> int:
 
 
 def append_inject_log(entry: dict) -> None:
+    tmp_path = f"{INJECT_LOG_PATH}.{os.getpid()}.tmp"
     try:
         lines = []
         if os.path.isfile(INJECT_LOG_PATH):
@@ -79,12 +81,15 @@ def append_inject_log(entry: dict) -> None:
         lines.append(json.dumps(entry, ensure_ascii=False))
         if len(lines) > MAX_LOG_ENTRIES:
             lines = lines[-MAX_LOG_ENTRIES:]
-        tmp_path = INJECT_LOG_PATH + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         os.replace(tmp_path, INJECT_LOG_PATH)
     except Exception:
-        pass
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 def clean_user_input(raw: str) -> str:
@@ -210,6 +215,57 @@ def is_valid_root_transcript(transcript_path: str) -> bool:
     return True
 
 
+def parse_parent_cascade_id(blob: bytes) -> str:
+    """Extract field 6 (parent_cascade_id) from ParentReference protobuf bytes."""
+    if not isinstance(blob, (bytes, bytearray)):
+        return ""
+    i = 0
+    length_total = len(blob)
+    while i < length_total:
+        tag = 0
+        shift = 0
+        while i < length_total:
+            b = blob[i]
+            i += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        else:
+            return ""
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            while i < length_total and (blob[i] & 0x80):
+                i += 1
+            i += 1
+        elif wire_type == 1:
+            i += 8
+        elif wire_type == 2:
+            seg_len = 0
+            shift = 0
+            while i < length_total:
+                b = blob[i]
+                i += 1
+                seg_len |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            else:
+                return ""
+            val = blob[i : i + seg_len]
+            i += seg_len
+            if i > length_total:
+                return ""
+            if field_num == 6:
+                return val.decode("utf-8", errors="replace").strip()
+        elif wire_type == 5:
+            i += 4
+        else:
+            return ""
+    return ""
+
+
 def whitelist_main_session(app_data_dir: str, cid: str, transcript_path: str = "") -> dict | None:
     """Strict whitelist: return annotation dict ONLY for top-level interactive main chats."""
     if os.path.exists(os.path.join(app_data_dir, "voice_chats", f"{cid}.json")):
@@ -240,21 +296,43 @@ def whitelist_main_session(app_data_dir: str, cid: str, transcript_path: str = "
     conv_db = os.path.join(app_data_dir, "conversations", f"{cid}.db")
     if not os.path.isfile(conv_db):
         return None
+    traj_id = ""
+    has_full_in_steps = True
+    user_turns = 0
     try:
         with open_sqlite_ro(conv_db) as con:
-            tm = con.execute("SELECT trajectory_type FROM trajectory_meta LIMIT 1").fetchone()
-            if not tm or int(tm[0]) != 4:
+            tm = con.execute("SELECT trajectory_id, trajectory_type FROM trajectory_meta LIMIT 1").fetchone()
+            if not tm or int(tm[1]) != 4:
                 return None
-            if con.execute("SELECT 1 FROM parent_references LIMIT 1").fetchone() is not None:
-                return None
+            # Allow in-place message edit/rewind (parent_cascade_id == cid); reject cross-session forks & /btw
+            for (pr_blob,) in con.execute("SELECT data FROM parent_references"):
+                if parse_parent_cascade_id(pr_blob) != cid:
+                    return None
             if con.execute("SELECT 1 FROM battle_mode_infos LIMIT 1").fetchone() is not None:
                 return None
+            traj_id = str(tm[0] or "")
+            try:
+                has_full_in_steps = (
+                    con.execute(
+                        "SELECT 1 FROM steps WHERE step_type = 101 AND instr(step_payload, ?) > 0 LIMIT 1",
+                        (_FULL_RULE_MARKER,),
+                    ).fetchone()
+                    is not None
+                )
+                user_turns = int(
+                    (con.execute("SELECT count(*) FROM steps WHERE step_type = 14").fetchone() or (0,))[0]
+                )
+            except sqlite3.Error:
+                pass
     except Exception:
         return None
 
     if not is_valid_root_transcript(transcript_path):
         return None
 
+    ann["trajectory_id"] = traj_id
+    ann["has_full_in_steps"] = has_full_in_steps
+    ann["user_turns"] = user_turns
     return ann
 
 
@@ -302,20 +380,37 @@ def main() -> None:
     except Exception:
         state = {}
 
+    traj_id = ann.get("trajectory_id", "")
+    prev_traj_id = state.get("traj_id", "")
+    was_rewound = bool(prev_traj_id and traj_id and prev_traj_id != traj_id)
+
     input_hash = hashlib.sha1(user_text.encode("utf-8")).hexdigest()[:16]
-    if state.get("last_hash") == input_hash:
+    if not was_rewound and state.get("last_hash") == input_hash:
         return emit_empty()
 
     prev_n = int(state.get("n", 0))
+    title = ann["title"]
+    formatted = bool(TITLE_RE.match(title))
+    has_full_in_steps = bool(ann.get("has_full_in_steps", True))
+    user_turns = int(ann.get("user_turns", 0))
+
+    if was_rewound and user_turns > 0:
+        prev_n = min(prev_n, max(0, user_turns - 1))
+
     n = prev_n + 1
     state["n"] = n
     state["last_hash"] = input_hash
+    if traj_id:
+        state["traj_id"] = traj_id
 
-    title = ann["title"]
-    formatted = bool(TITLE_RE.match(title))
-    full_sent = bool(state.get("full_sent", prev_n >= 1 and formatted))
+    if state.get("full_sent") and not has_full_in_steps:
+        full_sent = formatted
+        state["full_sent"] = full_sent
+    else:
+        full_sent = bool(state.get("full_sent", prev_n >= 1 and formatted))
+
     default_last_review = (prev_n // REVIEW_INTERVAL) * REVIEW_INTERVAL or (1 if prev_n >= 1 else 0)
-    last_review = int(state.get("last_review", default_last_review))
+    last_review = min(int(state.get("last_review", default_last_review)), prev_n)
     gap = n - last_review
     is_light_turn = len(user_text) <= LIGHT_INPUT_MAX_CHARS
 
