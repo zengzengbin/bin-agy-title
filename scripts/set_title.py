@@ -11,6 +11,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -20,6 +21,8 @@ PLUGIN_DIR = os.path.dirname(SCRIPT_DIR)
 STATE_DIR = os.path.join(PLUGIN_DIR, "state")
 INJECT_LOG_PATH = os.path.join(STATE_DIR, "inject_log.jsonl")
 PAUSED_FILE = os.path.join(PLUGIN_DIR, "paused")
+# "emoji subject｜goal": emoji run, one space, exactly one full-width bar with no spaces around it
+TITLE_RE = re.compile(r"^[^\s\w｜]+ [^\s｜][^｜]*(?<!\s)｜(?!\s)[^｜]+$")
 
 
 def print_inject_stats() -> int:
@@ -104,7 +107,7 @@ def main() -> int:
     parser.add_argument("--resume", action="store_true", help="Resume automatic naming globally")
     parser.add_argument("--status", action="store_true", help="Show current conversation naming status")
     parser.add_argument("--stats", action="store_true", help="Show rolling injection log statistics")
-    parser.add_argument("--force", action="store_true", help="Allow renaming even if locally pinned")
+    parser.add_argument("--force", action="store_true", help="Allow renaming even if locally pinned or unformatted")
     args = parser.parse_args()
 
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -201,6 +204,15 @@ def main() -> int:
     if not new_title:
         print("skipped: empty title")
         return 0
+
+    if not args.force and not TITLE_RE.match(new_title):
+        print(
+            f"error: invalid title format: {new_title!r} "
+            "(expected 'emoji 对象｜目标': emoji + one space + subject｜goal, "
+            "with exactly one '｜' and no spaces around it)",
+            file=sys.stderr,
+        )
+        return 1
 
     if ann.get("title") == new_title:
         print(f"unchanged: {new_title}")
