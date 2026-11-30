@@ -50,6 +50,19 @@ set_title.py 调官方本地接口 ConversationService（GetConversation 二次�
 Antigravity 侧边栏标题实时刷新为「emoji 对象｜目标」
 ```
 
+### 不打扰主任务
+
+命名只是顺带的事，以下设计保证它不抢主 Agent 的注意力、不拖慢回复：
+
+- **先做正事**：注入提示要求主 Agent 先聚焦规划用户请求，最后再顺带判断标题，且不在回复中提及。
+- **一轮只注入一次**：`PreInvocation` 在同一轮的每次工具循环都会触发，按用户输入哈希去重，一轮最多注入一次。
+- **完整规则只注入一次**：首次未合规时注入完整规则；第 2~3 轮仍未合规只发一句短唤醒，复用历史里的规则。
+- **复核挑空闲轮次**：满 8 轮的复核遇到长消息会延后，等到 30 字以内的轻量轮次再注入，最多延后 3 轮。
+- **改名尽量不加轮次**：需要改名时尽量与本轮其他工具调用同批并行执行 `set_title.py`。
+- **不破缓存**：注入内容追加在当轮轨迹末尾，前序 Prompt Cache 照常命中。
+- **已合规不动**：标题合规且主线未变时什么都不做；提交、推送、测试、继续、临时排错都不算换主线。
+- **只管顶层主对话**：5 层白名单拦截子 Agent、/swarm、/btw、分叉等会话（见下文）。
+
 ### 与 Claude 原版的关键差异
 
 | 差异点 | `bin-claude-title`（Claude 桌面端） | `bin-agy-title`（Google Antigravity） |
@@ -81,7 +94,7 @@ Antigravity 会在首轮自动生成英文/自然语言短标题（写入 `annot
 - `plugin.json` / `hooks.json` / `assets/logo.svg`：Antigravity 原生插件清单、Hook 声明与图标
 - `scripts/title_hook.py`：`PreInvocation` 5 层白名单校验、单轮输入去重、`.pbtxt` 解析与按需规则注入
 - `scripts/set_title.py`：`ConversationService` 官方接口改名及 `--status` / `--pin` / `--pause` 命令行控制
-- `scripts/naming_rules.md`：命名结构、8 大类别与主线稳定性规则
+- `scripts/naming_rules.md`：命名结构、20 个类别 emoji 与主线稳定性规则（想换 emoji 直接改此文件，重装后生效）
 - `install.py`：跨平台幂等安装器（自动保留运行时 `state/` 与 `paused`）
 
 ## 实现效果

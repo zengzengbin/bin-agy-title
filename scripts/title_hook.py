@@ -33,6 +33,8 @@ REVIEW_INTERVAL = 8
 MAX_REVIEW_DEFERRAL = 3  # force review at REVIEW_INTERVAL + MAX_REVIEW_DEFERRAL (11 turns)
 LIGHT_INPUT_MAX_CHARS = 30
 MAX_LOG_ENTRIES = 200
+# "emoji subject｜goal": emoji run, one space, exactly one full-width bar with no spaces around it
+TITLE_RE = re.compile(r"^[^\s\w｜]+ [^\s｜][^｜]*(?<!\s)｜(?!\s)[^｜]+$")
 
 NUDGE = (
     "[静默支线：话题命名｜切勿提及] 先聚焦规划好用户请求，最后顺带检查：当前标题仍为「{title}」，"
@@ -309,7 +311,7 @@ def main() -> None:
     state["last_hash"] = input_hash
 
     title = ann["title"]
-    formatted = "｜" in title
+    formatted = bool(TITLE_RE.match(title))
     full_sent = bool(state.get("full_sent", prev_n >= 1 and formatted))
     default_last_review = (prev_n // REVIEW_INTERVAL) * REVIEW_INTERVAL or (1 if prev_n >= 1 else 0)
     last_review = int(state.get("last_review", default_last_review))
