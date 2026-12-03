@@ -409,6 +409,7 @@ def main() -> None:
 
     default_last_review = (prev_n // REVIEW_INTERVAL) * REVIEW_INTERVAL or (1 if prev_n >= 1 else 0)
     last_review = min(int(state.get("last_review", default_last_review)), prev_n)
+    state["last_review"] = last_review  # persist the baseline so the default is never re-guessed on later turns
     gap = n - last_review
     is_light_turn = len(user_text) <= LIGHT_INPUT_MAX_CHARS
 
