@@ -346,7 +346,8 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     try:
-        raw_stdin = sys.stdin.read()
+        # decode raw bytes as UTF-8: Windows' default stdin codec (GBK) mangles CJK prompts
+        raw_stdin = sys.stdin.buffer.read().decode("utf-8", "replace")
         if not raw_stdin.strip():
             return emit_empty()
         data = json.loads(raw_stdin)
