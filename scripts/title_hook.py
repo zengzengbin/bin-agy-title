@@ -4,7 +4,8 @@ the conversation title (via scripts/set_title.py -> ConversationService/UpdateCo
 
 Key mechanisms:
 1. Strict 5-layer WHITELIST: only top-level interactive main conversations pass.
-2. Per-turn deduplication: ignores tool-loop continuations within the same user turn.
+2. Per-turn deduplication: ignores tool-loop continuations within the same user turn; the same
+   text sent again as a new message still counts as a turn.
 3. Single full-rule injection: full rules are sent at most once per conversation
    (turns 2-3 fall back to a tiny nudge if still unformatted, leveraging persistent history).
 4. Lightweight-turn review deferral: after 8 turns since last check, waits for a short
@@ -55,6 +56,21 @@ _SIMPLE_ESCAPES = {
     ord('"'): b'"',
     ord("'"): b"'",
 }
+
+
+def shown(title: str) -> str:
+    """Title as quoted to the agent; a near miss also says which part of the format is wrong."""
+    if "｜" not in title or TITLE_RE.match(title):
+        return title
+    if title.count("｜") > 1:
+        why = "只能有一个｜"
+    elif re.search(r"\s｜|｜\s", title):
+        why = "｜两侧不能有空格"
+    elif re.match(r"[^\s\w｜]+\w", title):
+        why = "emoji 后缺一个空格"
+    else:
+        why = "须为 emoji＋一个空格＋对象｜目标"
+    return f"{title}（格式不合：{why}）"
 
 
 def emit_empty() -> None:
@@ -384,14 +400,18 @@ def main() -> None:
     was_rewound = bool(prev_traj_id and traj_id and prev_traj_id != traj_id)
 
     input_hash = hashlib.sha1(user_text.encode("utf-8")).hexdigest()[:16]
-    if not was_rewound and state.get("last_hash") == input_hash:
+    user_turns = int(ann.get("user_turns", 0))
+    # On a turn's first model call (invocationNum 0, which protojson may omit), a higher user-step count
+    # means the user sent the same text again ("继续", "继续"), not that a tool loop is continuing.
+    first_call = not int(data.get("invocationNum") or 0) and ("invocationNum" in data or "initialNumSteps" in data)
+    resent = first_call and user_turns > int(state.get("user_turns", user_turns))
+    if not was_rewound and not resent and state.get("last_hash") == input_hash:
         return emit_empty()
 
     prev_n = int(state.get("n", 0))
     title = ann["title"]
     formatted = bool(TITLE_RE.match(title))
     has_full_in_steps = bool(ann.get("has_full_in_steps", True))
-    user_turns = int(ann.get("user_turns", 0))
 
     if was_rewound and user_turns > 0:
         prev_n = min(prev_n, max(0, user_turns - 1))
@@ -399,6 +419,7 @@ def main() -> None:
     n = prev_n + 1
     state["n"] = n
     state["last_hash"] = input_hash
+    state["user_turns"] = user_turns
     if traj_id:
         state["traj_id"] = traj_id
 
@@ -433,7 +454,7 @@ def main() -> None:
         save_state(state_path, state)
         return emit_empty()
 
-    display_title = title or "（默认未命名）"
+    display_title = shown(title) or "（默认未命名）"
     if kind == "full":
         rules_file = os.path.join(SCRIPT_DIR, "naming_rules.md")
         with open(rules_file, encoding="utf-8") as f:

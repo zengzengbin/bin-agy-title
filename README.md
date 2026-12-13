@@ -28,7 +28,7 @@ This project is a **Google Antigravity native plugin port** of [oil-oil/oil-code
 Naming is a side task, so it is kept from pulling the main agent off your request:
 
 - **Your request first**: the injected prompt tells the agent to focus on and plan your request first, and only then consider the title, without mentioning it.
-- **At most one injection per turn**: `PreInvocation` fires on every tool-loop step, so injections are deduplicated by a hash of your input.
+- **At most one injection per turn**: `PreInvocation` fires on every tool-loop step, so injections are deduplicated by a hash of your input; sending the same text again (such as "continue") still counts as a new turn.
 - **Full rules once**: the full rules are injected at most once; turns 2–3 get a one-line nudge that relies on the rules already in history.
 - **Reviews wait for a quiet turn**: the 8-turn review is deferred past long prompts to a light one (30 characters or fewer), forced after 3 more turns at most.
 - **Renames piggyback**: when a rename is needed, `set_title.py` runs in parallel with the turn's other tool calls where possible.
