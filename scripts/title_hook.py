@@ -286,7 +286,7 @@ def whitelist_main_session(app_data_dir: str, cid: str, transcript_path: str = "
         return None
 
     ann = read_annotation_info(app_data_dir, cid)
-    if not ann["exists"] or not ann["has_view_time"] or ann["pinned"] or ann["archived"]:
+    if not ann["exists"] or not ann["has_view_time"] or ann["archived"]:
         return None
 
     sum_db = os.path.join(app_data_dir, "conversation_summaries.db")

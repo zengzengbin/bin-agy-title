@@ -196,8 +196,8 @@ def main() -> int:
         print("skipped: non-top-level or automated conversation")
         return 0
 
-    if not args.force and (ann.get("pinned") or ann.get("archived") or os.path.exists(pin_file)):
-        print("skipped: conversation is pinned or archived")
+    if not args.force and (ann.get("archived") or os.path.exists(pin_file)):
+        print("skipped: conversation is locally pinned or archived")
         return 0
 
     new_title = sanitize_title(args.title)

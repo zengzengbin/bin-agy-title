@@ -80,7 +80,7 @@ Antigravity 侧边栏标题实时刷新为「emoji 对象｜目标」
 | 层级 | 只读数据源 | 放行条件 | 自动拦截的非主会话 |
 | --- | --- | --- | --- |
 | **1. 非语音模式** | `voice_chats/<id>.json` | 文件不存在 | 实时语音通话（Voice Mode） |
-| **2. 桌面端已浏览** | `annotations/<id>.pbtxt` | 文件存在且含 `last_user_view_time`，未 `pinned` / `archived` | `/btw` 侧边提问、无头 CLI `agy -p`、未打开过的后台任务、未落盘未知会话 |
+| **2. 桌面端已浏览** | `annotations/<id>.pbtxt` | 文件存在且含 `last_user_view_time`，未 `archived`（侧栏 UI 置顶仍参与命名） | `/btw` 侧边提问、无头 CLI `agy -p`、未打开过的后台任务、未落盘未知会话 |
 | **3. 顶层非 Agent 索引** | `conversation_summaries.db` | 记录存在，且 `agent_name=""`、`parent_conversation_id=""`、`nesting_depth=0`、`battle_id=""` | 所有内置/自定义 Subagent、`/swarm` 全部 Worker（含在面板点开查看过或分叉的）、`/boost` 派生代理、`run_workflow`、Arena 模型对比 |
 | **4. 主对话轨迹类型** | `conversations/<id>.db` | `trajectory_type == 4`（主 Cascade），无跨会话 `parent_references`（保留同会话消息编辑回退），且 `battle_mode_infos` 为空 | `/btw`（`type=22` 且有跨会话 `parent_references`）、分叉会话、内联编辑/终端生成轨迹 |
 | **5. 起始轨迹与 API 兜底** | `transcript.jsonl` + `set_title.py` | 首步 `step_index == 0` 且有显式用户输入；改名脚本二次校验 `rootConversationId == self` 且无 `automation` 标签 | 中途分叉会话、`CreateConversation` 自动化任务 |
@@ -109,7 +109,7 @@ Antigravity 会在首轮自动生成英文/自然语言短标题（写入 `annot
 | `n=1..3` 未格式化标题注入完整规则；改好后 `n=2..7` 静默输出 `{}` | ✅ |
 | 单轮内多次工具循环（含 `<ADDITIONAL_METADATA>` 时间戳变化）哈希去重不重复注入 | ✅ |
 | `n=8`（每 8 轮）定频注入 2 行精简复核提示 | ✅ |
-| `paused` 全局暂停、UI `pinned:true` 与本地 `state/<id>.pinned` 拦截 | ✅ |
+| `paused` 全局暂停与本地 `state/<id>.pinned` 拦截（UI 置顶放行） | ✅ |
 | Windows `cmd /c` 真实插件目录调用与 `GetAllPlugins` 动态发现（`disabled: false, hasHooks: true`） | ✅ |
 
 ### 2. 本机 137 条真实历史会话全量白名单回归
