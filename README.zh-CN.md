@@ -58,6 +58,7 @@ Antigravity 侧边栏标题实时刷新为「emoji 对象｜目标」
 - **一轮只注入一次**：`PreInvocation` 在同一轮的每次工具循环都会触发，按用户输入哈希去重，一轮最多注入一次；连续发送相同内容（如「继续」）仍按多轮计数。
 - **完整规则只注入一次**：首次未合规时注入完整规则；第 2~3 轮仍未合规只发一句短唤醒，复用历史里的规则。
 - **复核挑空闲轮次**：满 8 轮的复核遇到长消息会延后，等到 30 字以内的轻量轮次再注入，最多延后 3 轮。
+- **不漏改**：前 3 轮非纯寒暄请求若主 Agent 在当轮仍忘了改名，`Stop` Hook 会在回合正常结束时静默拉住补改 1 次（已合规或纯寒暄则 0 感知直接放行）。
 - **改名尽量不加轮次**：需要改名时尽量与本轮其他工具调用同批并行执行 `set_title.py`。
 - **不破缓存**：注入内容追加在当轮轨迹末尾，前序 Prompt Cache 照常命中。
 - **已合规不动**：标题合规且主线未变时什么都不做；提交、推送、测试、继续、临时排错都不算换主线。
@@ -92,7 +93,7 @@ Antigravity 会在首轮自动生成英文/自然语言短标题（写入 `annot
 ### 文件清单
 
 - `plugin.json` / `hooks.json` / `assets/logo.svg`：Antigravity 原生插件清单、Hook 声明与图标
-- `scripts/title_hook.py`：`PreInvocation` 5 层白名单校验、单轮输入去重、`.pbtxt` 解析与按需规则注入
+- `scripts/title_hook.py`：`PreInvocation` 5 层白名单校验、单轮输入去重、`.pbtxt` 解析、按需规则注入，以及 `Stop` 漏改兜底
 - `scripts/set_title.py`：`ConversationService` 官方接口改名及 `--status` / `--pin` / `--pause` 命令行控制
 - `scripts/naming_rules.md`：命名结构、20 个类别 emoji 与主线稳定性规则（想换 emoji 直接改此文件，重装后生效）
 - `install.py`：跨平台幂等安装器（自动保留运行时 `state/` 与 `paused`）
@@ -145,7 +146,7 @@ python install.py
 - **命令行快捷控制**（在 Antigravity 会话终端中）：
   - 查看当前话题命名状态与累计注入量：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --status`
   - 查看全局注入日志与 Token 统计（自动保留近 200 条）：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --stats`
-  - 固定当前话题标题：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --pin`（或在 UI 侧边栏直接 Pin 该会话）
+  - 固定当前话题标题：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --pin`（仅本地 `--pin` 锁定标题；UI 侧栏置顶仍参与自动命名）
   - 取消固定：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --unpin`
   - 全局暂停 / 恢复：`python ~/.gemini/config/plugins/bin-agy-title/scripts/set_title.py --pause` / `--resume`（等价于创建/删除 `~/.gemini/config/plugins/bin-agy-title/paused`）
 - **完全卸载**：删除 `~/.gemini/config/plugins/bin-agy-title/` 目录即可。

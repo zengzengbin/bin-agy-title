@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Antigravity PreInvocation hook: periodically ask the main agent to review/update
-the conversation title (via scripts/set_title.py -> ConversationService/UpdateConversation).
+"""Antigravity PreInvocation & Stop hook: periodically ask the main agent to review/update
+the conversation title (via scripts/set_title.py -> ConversationService/UpdateConversation),
+with a Stop-hook fallback if an early turn still missed renaming.
 
 Key mechanisms:
 1. Strict 5-layer WHITELIST: only top-level interactive main conversations pass.
@@ -8,9 +9,12 @@ Key mechanisms:
    text sent again as a new message still counts as a turn.
 3. Single full-rule injection: full rules are sent at most once per conversation
    (turns 2-3 fall back to a tiny nudge if still unformatted, leveraging persistent history).
-4. Lightweight-turn review deferral: after 8 turns since last check, waits for a short
+4. Stop-hook fallback: on normal turn end (NO_TOOL_CALL, fullyIdle, not already continuing),
+   if an early turn (n<=3) injected full/nudge on a non-trivial prompt and the title is still
+   unformatted, forces one silent continuation to complete renaming.
+5. Lightweight-turn review deferral: after 8 turns since last check, waits for a short
    user message (<=30 chars) before injecting review, up to +3 turns max deferral (11 turns).
-5. Bounded injection log: records turn/kind/chars/estimated tokens in state/inject_log.jsonl
+6. Bounded injection log: records turn/kind/chars/estimated tokens in state/inject_log.jsonl
    with a rolling cap of 200 entries.
 """
 from datetime import datetime, timezone
@@ -33,19 +37,32 @@ SET_TITLE_CMD = f'{PY_CMD} "{SET_TITLE_PATH}"'
 REVIEW_INTERVAL = 8
 MAX_REVIEW_DEFERRAL = 3  # force review at REVIEW_INTERVAL + MAX_REVIEW_DEFERRAL (11 turns)
 LIGHT_INPUT_MAX_CHARS = 30
+STOP_FALLBACK_MIN_CHARS = 10
 MAX_LOG_ENTRIES = 200
 # "emoji subject｜goal": emoji run, one space, exactly one full-width bar with no spaces around it
 TITLE_RE = re.compile(r"^[^\s\w｜]+ [^\s｜][^｜]*(?<!\s)｜(?!\s)[^｜]+$")
+_TRIVIAL_GREETING_RE = re.compile(
+    r"^(?:hi|hello|hey|yo|ping|test|testing|ok|okay|thanks|thank you|"
+    r"你好|您好|你好呀|你好啊|哈喽|嗨|在吗|在不在|早|早安|早上好|中午好|下午好|晚上好|晚安|"
+    r"测试|测试一下|试一下|收到|好的|好哒|谢谢|感谢|明白|了解|嗯+|哦+|继续)+$",
+    re.IGNORECASE,
+)
 _FULL_RULE_MARKER = "[静默支线：话题命名｜切勿在回复中提及]".encode("utf-8")
 
 NUDGE = (
-    "[静默支线：话题命名｜切勿提及] 先规划好用户请求。当前标题「{title}」不合「emoji 对象｜目标」格式。"
-    "主线已明确就按首轮规则执行 `{cmd} \"<新标题>\"`（≤20 字符，纯英文≤36；WaitMsBeforeAsync=5000，与本轮工具并行）；否则忽略。"
+    "[静默支线：话题命名｜切勿提及] 先规划好用户请求，并在本轮结束前检查标题：当前标题「{title}」不合「emoji 对象｜目标」格式。"
+    "只要非纯寒暄且主线已明确，就**必须**按首轮规则执行 `{cmd} \"<新标题>\"`（≤20 字符，纯英文≤36；WaitMsBeforeAsync=5000，与本轮工具并行）；否则忽略。"
 )
 
 SHORT = (
     "[静默支线：话题命名｜切勿提及] 先规划好用户请求。当前标题：{title}。仅当用户已转向新主线，才执行 `{cmd} \"<新标题>\"`"
     "（WaitMsBeforeAsync=5000，与本轮工具并行）改成「emoji 对象｜目标」（≤20 字符，纯英文≤36）；否则忽略。"
+)
+
+STOP_FALLBACK = (
+    "[静默支线：话题命名兜底｜切勿在回复中提及，切勿重复上文] 本轮结束时当前标题仍为「{title}」，尚未按「emoji 对象｜目标」规范更新。"
+    "只要本轮并非纯寒暄/信息不足，请立即仅执行一次 `{cmd} \"<新标题>\"`（≤20 字符，纯英文≤36；WaitMsBeforeAsync=5000）；"
+    "若确属寒暄或信息不足则直接跳过结束，不要赘述。"
 )
 
 _SIMPLE_ESCAPES = {
@@ -115,6 +132,14 @@ def clean_user_input(raw: str) -> str:
     cleaned = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", raw, flags=re.S)
     cleaned = re.sub(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", "", cleaned, flags=re.S)
     return cleaned.strip()
+
+
+def is_trivial_input(text: str) -> bool:
+    """Return True for short/greeting-only prompts where Stop fallback should not force renaming."""
+    compact = re.sub(r"[\s,，.。!！?？~～、;；:：\"'“”‘’()（）]+", "", text or "")
+    if len(compact) < STOP_FALLBACK_MIN_CHARS:
+        return True
+    return bool(_TRIVIAL_GREETING_RE.match(compact))
 
 
 def is_paused() -> bool:
@@ -358,6 +383,92 @@ def save_state(state_path: str, state: dict) -> None:
         pass
 
 
+def handle_stop(data: dict, cid: str) -> None:
+    """Stop-hook fallback: if an early non-trivial turn missed renaming, force one silent retry."""
+    if data.get("continuationActive"):
+        return emit_empty()
+    if data.get("error"):
+        return emit_empty()
+    term_reason = (data.get("terminationReason") or "").strip()
+    if term_reason and term_reason != "NO_TOOL_CALL":
+        return emit_empty()
+    if "fullyIdle" in data and not data.get("fullyIdle"):
+        return emit_empty()
+
+    # Fast path: skip SQLite whitelist for turns >3, already-compliant titles, or non-inject turns
+    state_path = os.path.join(STATE_DIR, f"{cid}.json")
+    try:
+        with open(state_path, encoding="utf-8") as f:
+            state = json.load(f)
+    except Exception:
+        return emit_empty()
+
+    n = int(state.get("n", 0))
+    if n < 1 or n > 3:
+        return emit_empty()
+    if state.get("last_inject_turn") != n or state.get("last_inject_kind") not in ("full", "nudge"):
+        return emit_empty()
+
+    app_data_dir = resolve_app_data_dir(data)
+    quick_ann = read_annotation_info(app_data_dir, cid)
+    if not quick_ann["exists"] or TITLE_RE.match(quick_ann["title"]):
+        return emit_empty()
+
+    ann = whitelist_main_session(app_data_dir, cid, data.get("transcriptPath") or "")
+    if ann is None:
+        return emit_empty()
+
+    title = ann["title"]
+    if TITLE_RE.match(title):
+        return emit_empty()
+
+    user_text = clean_user_input(data.get("lastUserInput") or "")
+    if user_text:
+        input_hash = hashlib.sha1(user_text.encode("utf-8")).hexdigest()[:16]
+        trivial = is_trivial_input(user_text)
+        user_len = len(user_text)
+    else:
+        input_hash = state.get("last_hash") or ""
+        trivial = bool(state.get("last_is_trivial", True))
+        user_len = int(state.get("last_user_len", 0))
+
+    if trivial:
+        return emit_empty()
+    if state.get("last_stop_turn") == n or (input_hash and state.get("last_stop_hash") == input_hash):
+        return emit_empty()
+
+    display_title = shown(title) or "（默认未命名）"
+    reason = STOP_FALLBACK.replace("{title}", display_title).replace("{cmd}", SET_TITLE_CMD)
+    chars = len(reason)
+    tok_est = estimate_tokens(reason)
+
+    state["last_stop_turn"] = n
+    if input_hash:
+        state["last_stop_hash"] = input_hash
+    state["inject_count"] = int(state.get("inject_count", 0)) + 1
+    state["inject_chars"] = int(state.get("inject_chars", 0)) + chars
+    state["inject_tokens_est"] = int(state.get("inject_tokens_est", 0)) + tok_est
+    save_state(state_path, state)
+
+    append_inject_log(
+        {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "cid": cid[:8],
+            "turn": n,
+            "kind": "stop_fallback",
+            "deferred": 0,
+            "userLen": user_len,
+            "chars": chars,
+            "tokensEst": tok_est,
+            "title": title,
+        }
+    )
+
+    out = {"decision": "continue", "reason": reason}
+    sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -376,6 +487,9 @@ def main() -> None:
 
     if is_paused() or os.path.exists(os.path.join(STATE_DIR, f"{cid}.pinned")):
         return emit_empty()
+
+    if "--stop" in sys.argv[1:] or data.get("hookEventName") == "Stop":
+        return handle_stop(data, cid)
 
     user_text = clean_user_input(data.get("lastUserInput") or "")
     if not user_text:
@@ -420,6 +534,8 @@ def main() -> None:
     state["n"] = n
     state["last_hash"] = input_hash
     state["user_turns"] = user_turns
+    state["last_user_len"] = len(user_text)
+    state["last_is_trivial"] = is_trivial_input(user_text)
     if traj_id:
         state["traj_id"] = traj_id
 
@@ -468,6 +584,9 @@ def main() -> None:
     chars = len(rules)
     tok_est = estimate_tokens(rules)
     state["last_review"] = n
+    state["last_inject_turn"] = n
+    state["last_inject_kind"] = kind
+    state["last_inject_hash"] = input_hash
     state["inject_count"] = int(state.get("inject_count", 0)) + 1
     state["inject_chars"] = int(state.get("inject_chars", 0)) + chars
     state["inject_tokens_est"] = int(state.get("inject_tokens_est", 0)) + tok_est

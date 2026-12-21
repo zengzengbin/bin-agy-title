@@ -41,7 +41,14 @@ def main() -> None:
                     "command": f"{PY_CMD} scripts/title_hook.py",
                     "timeout": 5,
                 }
-            ]
+            ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": f"{PY_CMD} scripts/title_hook.py --stop",
+                    "timeout": 5,
+                }
+            ],
         }
     }
     hooks_path = os.path.join(DEST_DIR, "hooks.json")

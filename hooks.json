@@ -6,6 +6,13 @@
         "command": "python scripts/title_hook.py",
         "timeout": 5
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python scripts/title_hook.py --stop",
+        "timeout": 5
+      }
     ]
   }
 }
